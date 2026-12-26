@@ -18,7 +18,8 @@ use crate::{
 };
 
 /// An iterator over events from an ffmpeg process, including parsed metadata, progress, and raw video frames.
-pub struct FfmpegIterator {
+pub struct FfmpegIterator<F = fn(&str)> {
+  on_error: Option<F>,
   rx: Receiver<FfmpegEvent>,
   tx: Option<SyncSender<FfmpegEvent>>,
   stdout: Option<ChildStdout>,
@@ -33,6 +34,7 @@ impl FfmpegIterator {
     let stdout = child.take_stdout();
 
     Ok(Self {
+      on_error: None,
       rx,
       tx: Some(tx),
       stdout,
@@ -40,6 +42,32 @@ impl FfmpegIterator {
     })
   }
 
+  /// Inspect library errors and FFmpeg error and fatal logs as they arrive.
+  /// All events are still yielded, so filters can be applied afterwards.
+  ///
+  /// ```no_run
+  /// # use ffmpeg_sidecar::iter::FfmpegIterator;
+  /// # fn process(events: FfmpegIterator) {
+  /// let frames = events
+  ///   .inspect_errors(|message| eprintln!("{message}"))
+  ///   .filter_frames();
+  /// for frame in frames {
+  ///   // Process each frame.
+  /// }
+  /// # }
+  /// ```
+  pub fn inspect_errors<F: FnMut(&str)>(self, inspect: F) -> FfmpegIterator<F> {
+    FfmpegIterator {
+      on_error: Some(inspect),
+      rx: self.rx,
+      tx: self.tx,
+      stdout: self.stdout,
+      metadata: self.metadata,
+    }
+  }
+}
+
+impl<F: FnMut(&str)> FfmpegIterator<F> {
   /// Called after all metadata has been obtained to spawn the thread that will
   /// handle output. The metadata is needed to determine the output format and
   /// other parameters.
@@ -76,7 +104,9 @@ impl FfmpegIterator {
           let errors = event_queue
             .iter()
             .filter_map(|e| match e {
-              FfmpegEvent::Error(e) | FfmpegEvent::Log(LogLevel::Error, e) => Some(e.to_string()),
+              FfmpegEvent::Error(e) | FfmpegEvent::Log(LogLevel::Error | LogLevel::Fatal, e) => {
+                Some(e.to_string())
+              }
               _ => None,
             })
             .collect::<Vec<String>>()
@@ -94,10 +124,10 @@ impl FfmpegIterator {
 
   //// Iterator filters
 
-  /// Returns an iterator over error messages (`FfmpegEvent::Error` and `FfmpegEvent::LogError`).
+  /// Yield only library errors and FFmpeg error and fatal log messages.
   pub fn filter_errors(self) -> impl Iterator<Item = String> {
     self.filter_map(|event| match event {
-      FfmpegEvent::Error(e) | FfmpegEvent::Log(LogLevel::Error, e) => Some(e),
+      FfmpegEvent::Error(e) | FfmpegEvent::Log(LogLevel::Error | LogLevel::Fatal, e) => Some(e),
       _ => None,
     })
   }
@@ -149,10 +179,24 @@ impl FfmpegIterator {
   }
 }
 
-impl Iterator for FfmpegIterator {
+impl<F: FnMut(&str)> Iterator for FfmpegIterator<F> {
   type Item = FfmpegEvent;
 
   fn next(&mut self) -> Option<Self::Item> {
+    let event = self.next_event()?;
+    if let Some(inspect) = &mut self.on_error {
+      match &event {
+        FfmpegEvent::Error(message)
+        | FfmpegEvent::Log(LogLevel::Error | LogLevel::Fatal, message) => inspect(message),
+        _ => {}
+      }
+    }
+    Some(event)
+  }
+}
+
+impl<F: FnMut(&str)> FfmpegIterator<F> {
+  fn next_event(&mut self) -> Option<FfmpegEvent> {
     let item = self.rx.recv().ok();
 
     if let Some(FfmpegEvent::LogEOF) = item {
@@ -359,4 +403,57 @@ pub fn spawn_stderr_thread(stderr: ChildStderr, tx: SyncSender<FfmpegEvent>) -> 
       };
     }
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn events(items: &[FfmpegEvent]) -> FfmpegIterator {
+    let (tx, rx) = sync_channel(items.len());
+    for event in items {
+      tx.send(event.clone()).unwrap();
+    }
+    FfmpegIterator {
+      rx,
+      tx: None,
+      stdout: None,
+      metadata: FfmpegMetadata::new(),
+      on_error: None,
+    }
+  }
+
+  #[test]
+  fn inspect_errors_preserves_the_event_stream() {
+    let items = [
+      FfmpegEvent::Error("library".into()),
+      FfmpegEvent::Log(LogLevel::Warning, "warning".into()),
+      FfmpegEvent::Log(LogLevel::Error, "error".into()),
+      FfmpegEvent::OutputChunk(vec![1, 2]),
+      FfmpegEvent::Log(LogLevel::Fatal, "fatal".into()),
+    ];
+    let mut messages = Vec::new();
+    let output: Vec<_> = events(&items)
+      .inspect_errors(|msg| messages.push(msg.to_owned()))
+      .collect();
+    assert_eq!(output, items);
+    assert_eq!(messages, ["library", "error", "fatal"]);
+    assert_eq!(events(&items).filter_errors().collect::<Vec<_>>(), messages);
+  }
+
+  #[test]
+  fn inspect_errors_is_lazy_and_chains_with_filters() {
+    let items = [
+      FfmpegEvent::Error("first".into()),
+      FfmpegEvent::OutputChunk(vec![42]),
+      FfmpegEvent::Error("last".into()),
+    ];
+    let mut messages = Vec::new();
+    let chunk = events(&items)
+      .inspect_errors(|msg| messages.push(msg.to_owned()))
+      .filter_chunks()
+      .next();
+    assert_eq!(chunk, Some(vec![42]));
+    assert_eq!(messages, ["first"]);
+  }
 }
