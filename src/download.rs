@@ -50,9 +50,9 @@ pub fn ffmpeg_download_url() -> Result<&'static str> {
   } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
     Ok("https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-linuxarm64-gpl-9.1.tar.xz")
   } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-    Ok("https://ffmpeg.martin-riedl.de/download/macos/amd64/1789931006_9.0.2/ffmpeg.zip")
+    Ok("https://ffmpeg.martin-riedl.de/download/macos/amd64/1795212433_9.1/ffmpeg.zip")
   } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-    Ok("https://www.osxexperts.net/ffmpeg91arm.zip") // Mac M1
+    Ok("https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/ffmpeg.zip")
   } else {
     anyhow::bail!("Unsupported platform; you can provide your own URL instead and call download_ffmpeg_package directly.")
   }
@@ -188,14 +188,14 @@ pub fn parse_linux_version(version: &str) -> Option<String> {
 pub fn check_latest_version() -> Result<String> {
   use anyhow::Context;
 
-  // Mac M1 doesn't have a manifest URL, so match the version provided in `ffmpeg_download_url`
+  // Mac Apple Silicon builds (Martin Riedl) are pinned; match the version in `ffmpeg_download_url`
   if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
     return Ok("9.1".to_string());
   }
 
   // Mac Intel builds (Martin Riedl) are pinned too; match the version in `ffmpeg_download_url`
   if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-    return Ok("9.0.2".to_string());
+    return Ok("9.1".to_string());
   }
 
   // Linux builds (BtbN) don't have a manifest URL either; match the pinned version in `ffmpeg_download_url`
