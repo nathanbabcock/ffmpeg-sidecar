@@ -200,7 +200,7 @@ pub fn check_latest_version() -> Result<String> {
 
   // Linux builds (BtbN) don't have a manifest URL either; match the pinned version in `ffmpeg_download_url`
   if cfg!(target_os = "linux") {
-    return Ok("9.0".to_string());
+    return Ok("9.1".to_string());
   }
 
   let manifest_url = ffmpeg_manifest_url()?;
