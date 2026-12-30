@@ -3,7 +3,10 @@
 use anyhow::Result;
 
 #[cfg(feature = "download_ffmpeg")]
-use std::path::{Path, PathBuf};
+use std::{
+  path::{Path, PathBuf},
+  time::Duration,
+};
 
 #[cfg(feature = "download_ffmpeg")]
 fn keep_only_ffmpeg_from_env() -> bool {
@@ -182,6 +185,57 @@ pub fn parse_linux_version(version: &str) -> Option<String> {
     .map(|s| s.to_string())
 }
 
+/// How long to wait before each retry of a failed request.
+#[cfg(feature = "download_ffmpeg")]
+const RETRY_DELAYS: [Duration; 3] = [
+  Duration::from_secs(1),
+  Duration::from_secs(2),
+  Duration::from_secs(4),
+];
+
+/// Whether a failed request might succeed if it's sent again. Permanent
+/// failures, such as a 404 or an invalid certificate, are not worth retrying.
+#[cfg(feature = "download_ffmpeg")]
+fn is_transient_error(error: &ureq::Error) -> bool {
+  use std::io::ErrorKind;
+
+  match error {
+    ureq::Error::StatusCode(status) => matches!(status, 408 | 429 | 500 | 502 | 503 | 504),
+    ureq::Error::Io(error) => matches!(
+      error.kind(),
+      ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionRefused
+        | ErrorKind::ConnectionReset
+        | ErrorKind::TimedOut
+        | ErrorKind::UnexpectedEof
+    ),
+    ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed => true,
+    _ => false,
+  }
+}
+
+/// Run a request, retrying after each of the given delays for as long as it
+/// fails with a transient error.
+#[cfg(feature = "download_ffmpeg")]
+fn retry_request<T>(
+  delays: &[Duration],
+  mut request: impl FnMut() -> Result<T, ureq::Error>,
+) -> Result<T, ureq::Error> {
+  for delay in delays {
+    match request() {
+      Err(error) if is_transient_error(&error) => std::thread::sleep(*delay),
+      result => return result,
+    }
+  }
+  request()
+}
+
+/// Make a GET request, retrying if the server is temporarily unavailable.
+#[cfg(feature = "download_ffmpeg")]
+fn get_with_retries(url: &str) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+  retry_request(&RETRY_DELAYS, || ureq::get(url).call())
+}
+
 /// Makes an HTTP request to obtain the latest version available online,
 /// automatically choosing the correct URL for the current platform.
 #[cfg(feature = "download_ffmpeg")]
@@ -204,8 +258,7 @@ pub fn check_latest_version() -> Result<String> {
   }
 
   let manifest_url = ffmpeg_manifest_url()?;
-  let string = ureq::get(manifest_url)
-    .call()
+  let string = get_with_retries(manifest_url)
     .context("Failed to GET the latest ffmpeg version")?
     .body_mut()
     .read_to_string()
@@ -219,6 +272,8 @@ pub fn check_latest_version() -> Result<String> {
 }
 
 /// Make an HTTP request to download an archive from the latest published release online.
+///
+/// Retries up to 3 times if the server is temporarily unavailable.
 #[cfg(feature = "download_ffmpeg")]
 pub fn download_ffmpeg_package(url: &str, download_dir: &Path) -> Result<PathBuf> {
   use anyhow::Context;
@@ -230,7 +285,7 @@ pub fn download_ffmpeg_package(url: &str, download_dir: &Path) -> Result<PathBuf
 
   let archive_path = download_dir.join(filename);
 
-  let mut response = ureq::get(url).call().context("Failed to download ffmpeg")?;
+  let mut response = get_with_retries(url).context("Failed to download ffmpeg")?;
 
   let mut file =
     File::create(&archive_path).context("Failed to create file for ffmpeg download")?;
@@ -242,6 +297,8 @@ pub fn download_ffmpeg_package(url: &str, download_dir: &Path) -> Result<PathBuf
 }
 
 /// Make an HTTP request to download an archive from the latest published release online with progress tracking.
+///
+/// Retries up to 3 times if the server is temporarily unavailable.
 #[cfg(feature = "download_ffmpeg")]
 pub fn download_ffmpeg_package_with_progress(
   url: &str,
@@ -261,7 +318,7 @@ pub fn download_ffmpeg_package_with_progress(
 
   let archive_path = download_dir.join(filename);
 
-  let mut response = ureq::get(url).call().context("Failed to download ffmpeg")?;
+  let mut response = get_with_retries(url).context("Failed to download ffmpeg")?;
 
   let total_size = response
     .headers()
@@ -421,7 +478,8 @@ fn unpack_ffmpeg_internal(
 
 #[cfg(all(test, feature = "download_ffmpeg"))]
 mod tests {
-  use super::keep_only_ffmpeg_from_value;
+  use super::{is_transient_error, keep_only_ffmpeg_from_value, retry_request};
+  use std::{io::ErrorKind, time::Duration};
 
   #[test]
   fn keep_only_ffmpeg_value_defaults_to_false() {
@@ -440,5 +498,49 @@ mod tests {
     assert!(!keep_only_ffmpeg_from_value(Some("false")));
     assert!(!keep_only_ffmpeg_from_value(Some("0")));
     assert!(!keep_only_ffmpeg_from_value(Some("yes")));
+  }
+
+  /// Runs a request that fails with `status` the first `failures` times.
+  /// Returns the result and the number of attempts made.
+  fn run_failing_request(status: u16, failures: usize) -> (Result<(), ureq::Error>, usize) {
+    let mut attempts = 0;
+    let result = retry_request(&[Duration::ZERO; 3], || {
+      attempts += 1;
+      if attempts <= failures {
+        Err(ureq::Error::StatusCode(status))
+      } else {
+        Ok(())
+      }
+    });
+    (result, attempts)
+  }
+
+  #[test]
+  fn retry_recovers_from_transient_errors() {
+    let (result, attempts) = run_failing_request(503, 2);
+    assert!(result.is_ok());
+    assert_eq!(attempts, 3);
+  }
+
+  #[test]
+  fn retry_gives_up_after_last_delay() {
+    let (result, attempts) = run_failing_request(503, usize::MAX);
+    assert!(matches!(result, Err(ureq::Error::StatusCode(503))));
+    assert_eq!(attempts, 4);
+  }
+
+  #[test]
+  fn retry_skips_permanent_errors() {
+    let (result, attempts) = run_failing_request(404, usize::MAX);
+    assert!(matches!(result, Err(ureq::Error::StatusCode(404))));
+    assert_eq!(attempts, 1);
+  }
+
+  #[test]
+  fn only_dropped_connections_are_transient_io_errors() {
+    let is_transient = |kind: ErrorKind| is_transient_error(&ureq::Error::Io(kind.into()));
+    assert!(is_transient(ErrorKind::ConnectionReset));
+    assert!(is_transient(ErrorKind::TimedOut));
+    assert!(!is_transient(ErrorKind::InvalidData)); // e.g. an invalid certificate
   }
 }
