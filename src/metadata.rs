@@ -80,6 +80,7 @@ impl FfmpegMetadata {
       .input_stream_titles
       .get(&(input_index, stream_index))
       .map(String::as_str)
+      .filter(|title| !title.trim().is_empty())
   }
 
   // Stream tags follow the stream event in separate log lines. Only read the
@@ -101,11 +102,15 @@ impl FfmpegMetadata {
     let stream = self.input_streams.last()?;
     let id = (stream.parent_index, stream.stream_index);
     match state {
-      Tags if key.trim().eq_ignore_ascii_case("title") && !value.trim().is_empty() => {
+      Tags if key.trim().eq_ignore_ascii_case("title") => {
         self.input_stream_titles.insert(id, value.trim().to_owned());
         Some(Title)
       }
-      Tags if !value.is_empty() => Some(Tags),
+      // Empty values and blank continuation lines are valid metadata.
+      Tags => match line {
+        "Side data:" | "Metadata:" | "Chapters:" | "Stream mapping:" => None,
+        _ => Some(Tags),
+      },
       // FFmpeg repeats the separator with a blank key for multiline values.
       Title if key.is_empty() => {
         let title = self.input_stream_titles.get_mut(&id)?;
@@ -164,6 +169,30 @@ mod tests {
       metadata.handle_event(&Some(event)).unwrap();
     }
     metadata
+  }
+
+  #[test]
+  fn input_titles_after_empty_metadata_values() {
+    let info = metadata(
+      "Input #0, nut, from 'input.nut':
+         Stream #0:0: Video: rawvideo, rgb24, 16x16, 1 fps
+           Metadata:
+             handler_name    :
+             title           : After empty
+         Stream #0:1: Subtitle: subrip
+           Metadata:
+             artist          : Top
+                             :
+                             : Bottom
+             title           : After blank line
+         Stream #0:2: Subtitle: subrip
+           Metadata:
+             title           :
+                             : Second line",
+    );
+    assert_eq!(info.input_stream_title(0, 0), Some("After empty"));
+    assert_eq!(info.input_stream_title(0, 1), Some("After blank line"));
+    assert_eq!(info.input_stream_title(0, 2), Some("\nSecond line"));
   }
 
   #[test]
