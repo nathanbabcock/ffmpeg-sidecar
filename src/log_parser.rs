@@ -57,7 +57,7 @@ impl<R: Read> FfmpegLogParser<R> {
         } else if let Some(output) = try_parse_output(line) {
           self.cur_section = LogSection::Output(output.index);
           return Ok(FfmpegEvent::ParsedOutput(output));
-        } else if line.contains("Stream mapping:") {
+        } else if line.strip_prefix("[info]").unwrap_or(line).trim() == "Stream mapping:" {
           self.cur_section = LogSection::StreamMapping;
         }
 
