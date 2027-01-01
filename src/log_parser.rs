@@ -491,17 +491,19 @@ fn try_parse_video_stream(mut comma_iter: CommaIter) -> Option<StreamTypeSpecifi
   let width = dims_iter.next()?.parse::<u32>().ok()?;
   let height = dims_iter.next()?.parse::<u32>().ok()?;
 
-  // FPS does not have to be the next part, so we iterate until we find it. There is nothing else we
-  // are interested in at this point, so its OK to skip anything in-between.
-  let fps = comma_iter
-    .find_map(|part| {
-      if part.trim().ends_with("fps") {
-        part.split_whitespace().next()
-      } else {
-        None
-      }
-    })
-    .and_then(|fps_str| fps_str.parse::<f32>().ok())?;
+  // FPS does not have to be the next part, so we search the remaining parts for it. Cover art often
+  // has no `fps`, only a `tbr`. An unknown rate must not discard the stream, because the metadata is
+  // only complete (and stdout only read) once every output stream has been parsed.
+  let parts: Vec<&str> = comma_iter.map(str::trim).collect();
+  let find_rate = |unit: &str| {
+    parts
+      .iter()
+      .find_map(|part| part.strip_suffix(unit))
+      .and_then(parse_rate)
+  };
+  let fps = find_rate(" fps")
+    .or_else(|| find_rate(" tbr"))
+    .unwrap_or(0.0);
 
   Some(StreamTypeSpecificData::Video(VideoStream {
     pix_fmt,
@@ -509,6 +511,14 @@ fn try_parse_video_stream(mut comma_iter: CommaIter) -> Option<StreamTypeSpecifi
     height,
     fps,
   }))
+}
+
+/// Parses a rate like `25`, `29.97` or `90k`. FFmpeg shortens multiples of 1000 to a `k` suffix.
+fn parse_rate(string: &str) -> Option<f32> {
+  match string.strip_suffix('k') {
+    Some(thousands) => thousands.parse::<f32>().ok().map(|rate| rate * 1000.0),
+    None => string.parse().ok(),
+  }
 }
 
 /// Parse a progress update line from ffmpeg.
@@ -688,6 +698,30 @@ mod tests {
       }
     }
     assert!(num_events > 1);
+  }
+
+  /// Cover art is logged with a rate of `90k`, and with no `fps` at all when it is an input stream
+  /// or a stream copy.
+  #[test]
+  fn test_parse_cover_art_stream() {
+    for line in [
+      "[info]   Stream #0:1: Video: png, rgb24(pc, gbr/unknown/unknown), 100x100 [SAR 1:1 DAR 1:1], 90k tbr, 90k tbn, start 0.025056 (attached pic)\n",
+      "[info]   Stream #0:1: Video: png, rgb24(pc, gbr/unknown/unknown, progressive), 100x100 [SAR 1:1 DAR 1:1], q=2-31, 200 kb/s, 90k fps, 90k tbn (attached pic)\n",
+    ] {
+      let stream = try_parse_stream(line).unwrap();
+      assert_eq!(stream.format, "png");
+      let video_data = stream.video_data().unwrap();
+      assert_eq!(video_data.width, 100);
+      assert_eq!(video_data.height, 100);
+      assert_eq!(video_data.fps, 90_000.0);
+    }
+  }
+
+  #[test]
+  fn test_parse_video_stream_without_rate() {
+    let line = "[info]   Stream #0:0: Video: png, rgb24, 100x100, q=2-31, 90k tbn (attached pic)\n";
+    let stream = try_parse_stream(line).unwrap();
+    assert_eq!(stream.video_data().unwrap().fps, 0.0);
   }
 
   /// Test case for https://github.com/nathanbabcock/ffmpeg-sidecar/issues/31
