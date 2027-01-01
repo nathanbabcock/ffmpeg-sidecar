@@ -770,6 +770,44 @@ fn test_stdout_interleaved_frames_fallback() -> anyhow::Result<()> {
   Ok(())
 }
 
+/// An output file with cover art must not prevent stdout from being read.
+#[test]
+fn test_cover_art() -> anyhow::Result<()> {
+  let input_path = "output/test_cover_art_input.mp3";
+  FfmpegCommand::new()
+    .args("-f lavfi -i sine=duration=0.2:sample_rate=8000".split(' '))
+    .args("-f lavfi -i color=size=100x100:rate=1:duration=1".split(' '))
+    .args("-map 0:a -map 1:v -c:v png -disposition:v attached_pic".split(' '))
+    .overwrite()
+    .output(input_path)
+    .spawn()?
+    .wait()?;
+
+  // FFmpeg logs the cover art with `90k fps` when encoding, and without any fps when copying.
+  for (codec, output_path) in [
+    ("png", "output/test_cover_art_encode.mp3"),
+    ("copy", "output/test_cover_art_copy.mp3"),
+  ] {
+    let mut iter = FfmpegCommand::new()
+      .input(input_path)
+      .codec_video(codec)
+      .overwrite()
+      .output(output_path)
+      .map("0:a")
+      .format("s16le")
+      .pipe_stdout()
+      .spawn()?
+      .iter()?;
+
+    let metadata = iter.collect_metadata()?;
+    assert!(metadata.input_streams.iter().any(|s| s.is_video()));
+    assert_eq!(metadata.output_streams.len(), 3);
+    assert!(iter.filter_chunks().count() > 0);
+  }
+
+  Ok(())
+}
+
 /// Make sure consecutive new lines in logs don't result in empty events.
 #[test]
 fn test_no_empty_events() -> anyhow::Result<()> {

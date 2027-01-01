@@ -138,7 +138,10 @@ pub struct VideoStream {
   pub width: u32,
   /// Height in pixels
   pub height: u32,
-  /// Framerate in frames per second
+  /// Framerate in frames per second.
+  ///
+  /// If FFmpeg logs no `fps` value, which is common for cover art, this is its
+  /// `tbr` value instead, or `0` if that is missing too.
   pub fps: f32,
 }
 
